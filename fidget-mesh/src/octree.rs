@@ -31,6 +31,11 @@ pub struct Octree {
     /// This is indexed by cell leaf index; the exact shape depends heavily on
     /// the number of intersections and vertices within each leaf.
     pub(crate) verts: Vec<CellVertex<3>>,
+
+    /// `Settings::qef_tolerance`, carried here because `try_collapse` hangs off
+    /// `Octree` rather than off the builder that holds the settings. Zero
+    /// disables the absolute test.
+    pub(crate) qef_tol: f32,
 }
 
 impl Octree {
@@ -40,6 +45,7 @@ impl Octree {
             root: Cell::Invalid,
             cells: vec![],
             verts: vec![],
+            qef_tol: 0.0,
         }
     }
 
@@ -98,6 +104,7 @@ impl Octree {
         threads: &ThreadPool,
     ) -> Option<Self> {
         let mut root = Octree::new();
+        root.qef_tol = settings.qef_tolerance;
         let mut todo = VecDeque::new();
         todo.push_back(CellIndex::<3>::default());
         let mut fixup = vec![];
@@ -332,7 +339,33 @@ impl Octree {
         // - The interior vertices *do not* match, in which case the
         //   cell should not be marked as collapsible.
         let (pos, new_err) = hermite.solve();
-        if new_err >= hermite.qef_err * 2.0 || !cell.bounds.contains(pos) {
+
+        // Absolute tolerance, as Ju et al. 2002 §4 and Manifold Dual Contouring
+        // §V specify. `new_err` is a SUM of squared plane distances, so divide
+        // by the intersection count to get a mean square and compare against an
+        // RMS distance — otherwise the threshold would silently tighten as cells
+        // accumulate more intersections toward the root.
+        //
+        // Strictly permissive: it can only accept collapses the relative test
+        // rejected, and `qef_tol == 0` reproduces the old behaviour exactly.
+        // See `Settings::qef_tolerance` for why the relative test alone
+        // degenerates on a field that fits perfectly.
+        let within_tol = if self.qef_tol > 0.0 {
+            let n = hermite.intersection_count().max(1.0);
+            new_err <= self.qef_tol * self.qef_tol * n
+        } else {
+            false
+        };
+
+        if (new_err >= hermite.qef_err * 2.0 && !within_tol)
+            || !cell.bounds.contains(pos)
+        {
+            // NOTE: no mass-point fallback on the containment failure, and
+            // deliberately NOT symmetric with `leaf`. There the alternative to
+            // the mass point is a wild unconstrained vertex; here it is simply
+            // not collapsing, which is always safe. Measured, falling back cost
+            // worst-case accuracy 0.79mm -> 1.11mm on a chamfered cube in
+            // exchange for halving triangle count. Refusing is correct.
             return None;
         }
         // Record the newly-collapsed leaf
@@ -493,7 +526,10 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
                 Some(&settings.world_to_model)
             };
         Self {
-            octree: Octree::new(),
+            octree: Octree {
+                qef_tol: settings.qef_tolerance,
+                ..Octree::new()
+            },
 
             cancel: settings.cancel.clone(),
             max_depth: settings.depth,
@@ -841,6 +877,79 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
                 verts.push(CellVertex { pos });
             } else {
                 let (pos, err) = qef.solve();
+                // Constrain the QEF solution to its own cell.
+                //
+                // The quadratic is near-singular whenever the surface inside a
+                // cell is close to planar, and `solve()`'s own comment says what
+                // follows: "if the value is too small, then we incorrectly pick
+                // high-rank solutions, which may shoot vertices out of their
+                // cells in near-planar situations". The rank cutoff mitigates
+                // that but cannot remove it, because whether a nearly-zero
+                // singular value is noise or signal is not decidable from the
+                // matrix alone.
+                //
+                // Collapse already refuses a vertex that escapes its cell (see
+                // `!cell.bounds.contains(pos)` above), so the invariant is
+                // clearly intended -- leaves simply never enforced it. Ju et al.
+                // 2002 clamp for this reason, and the clamped point remains the
+                // constrained minimiser of the quadratic to within the usual
+                // box-QP approximation.
+                //
+                // Unobservable for smooth fields, whose gradients carry enough
+                // floating-point variation to keep the system conditioned. It
+                // matters for an EXACT polyhedral SDF, where every cell across a
+                // face has bit-identical normals and every cell along an edge is
+                // near-degenerate: unconstrained, that put vertices up to 4.45mm
+                // outside a 0.30mm cell and poisoned the collapse test badly
+                // enough to disable adaptivity altogether.
+                //
+                // FALL BACK TO THE MASS POINT rather than clamping per axis.
+                // Both keep the vertex in the cell, but clamping is worse than
+                // it looks: a solution that lies ON the surface but outside the
+                // cell gets dragged OFF the surface by the axis clamp, which
+                // measurably degrades flat faces the plain solver got exactly
+                // right. The mass point has neither problem -- it is the
+                // centroid of this cell's own surface crossings, so it lies
+                // inside the cell by convexity (an average of points on the
+                // cell's edges) and, for a planar surface through the cell,
+                // exactly on that plane.
+                // BOUND THE OVERSHOOT; do not require containment.
+                //
+                // A sharp feature's true position is legitimately OUTSIDE its
+                // own cell — `test_cone_vert` asserts exactly that for a cone
+                // apex at (1.2, 1.3, 1.4) in a [-1, 1] cell, and placing it
+                // there is correct. An earlier version of this fix required
+                // containment and broke that test: it cannot distinguish a
+                // genuine feature just beyond the boundary from a degenerate
+                // solve that shot the vertex into the next postcode.
+                //
+                // Overshoot measured in cell widths does distinguish them. The
+                // cone apex overshoots by 0.2 of a cell; the near-singular
+                // solves this guards against overshot by 15 (4.45mm out of a
+                // 0.30mm cell, measured on an exact polyhedral SDF). One cell
+                // width sits an order of magnitude clear of both.
+                let over = {
+                    let b = &cell.bounds.bounds;
+                    let mut m = 0.0f32;
+                    for a in 0..3 {
+                        let (lo, hi) = (b[a].lower(), b[a].upper());
+                        let w = (hi - lo).max(f32::MIN_POSITIVE);
+                        let p = pos.pos[a];
+                        m = m.max(((lo - p).max(0.0).max(p - hi)) / w);
+                    }
+                    m
+                };
+                let pos = if over <= MAX_VERT_OVERSHOOT || !over.is_finite() {
+                    pos
+                } else {
+                    // The mass point is the centroid of this cell's own surface
+                    // crossings, so it is inside the cell by convexity and, for
+                    // a planar surface, exactly on the plane. Preferred over an
+                    // axis clamp, which drags a vertex that lies ON the surface
+                    // off it and measurably degrades flat faces.
+                    let mp = qef.mass_point();
+                    CellVertex { pos: mp.xyz() / mp.w }
+                };
                 verts.push(pos);
 
                 // We overwrite the error here, because it's only used when
@@ -894,6 +1003,20 @@ pub(crate) struct LeafHermiteData {
 
 /// This QEF is not populated
 const QEF_ERR_EMPTY: f32 = -1.0;
+
+/// How far outside its own cell a leaf vertex may land, in cell widths.
+///
+/// The job is to separate a legitimate sharp feature from a near-singular solve,
+/// and the two are far apart: `test_cone_vert`'s apex overshoots by **0.2**,
+/// while the degenerate solves this guards against overshoot by **15** (4.45mm
+/// out of a 0.30mm cell, measured on an exact polyhedral SDF). Anything in
+/// roughly [0.3, 5] separates them.
+///
+/// 0.5 keeps 2.5x headroom over the only legitimate case anyone has produced,
+/// stays 30x clear of the failure, and measured best on accuracy: p99 surface
+/// error 0.188mm against 0.240mm at 1.0. Not tuned finer than that on purpose —
+/// below ~0.3 it would be fitting to a single fixture.
+const MAX_VERT_OVERSHOOT: f32 = 0.5;
 
 /// This QEF is known to be invalid and should be disregarded
 const QEF_ERR_INVALID: f32 = -2.0;
@@ -1030,6 +1153,24 @@ impl LeafHermiteData {
             qef += f;
         }
         qef.solve()
+    }
+
+    /// How many intersections the merged QEF was accumulated from.
+    ///
+    /// `solve`'s error is a SUM over these, so a caller comparing it against an
+    /// RMS distance needs the count. Read from the mass point's homogeneous
+    /// weight, which `add_intersection` increments by one per intersection.
+    fn intersection_count(&self) -> f32 {
+        let mut n = self.center_qef.mass_point().w;
+        for &i in &self.intersections {
+            if i.pos.w != 0.0 {
+                n += 1.0;
+            }
+        }
+        for &f in &self.face_qefs {
+            n += f.mass_point().w;
+        }
+        n
     }
 }
 

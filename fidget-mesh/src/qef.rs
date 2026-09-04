@@ -35,7 +35,10 @@ impl QuadraticErrorSolver {
         }
     }
 
-    #[cfg(test)]
+    /// Centroid of the accumulated intersections, homogeneous.
+    ///
+    /// Was test-only; `Octree::leaf` now needs it as the in-cell fallback when
+    /// a near-degenerate solve throws the QEF vertex clear of its own cell.
     pub fn mass_point(&self) -> nalgebra::Vector4<f32> {
         self.mass_point
     }
