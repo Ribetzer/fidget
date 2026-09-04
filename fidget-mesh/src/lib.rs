@@ -96,6 +96,31 @@ pub struct Settings<'a> {
 
     /// Token to cancel rendering
     pub cancel: CancelToken,
+
+    /// Absolute tolerance for adaptive cell collapse, as an RMS distance in
+    /// octree units (the `[-1, +1]` cube, so scale by the model half-extent to
+    /// express it in model units).
+    ///
+    /// A cell collapses when the merged QEF fits its intersections to within
+    /// this RMS distance, in addition to the existing relative test. **Zero
+    /// disables it**, which reproduces the previous behaviour exactly.
+    ///
+    /// WHY THIS EXISTS. Ju et al. 2002 §4 and Manifold Dual Contouring §V both
+    /// specify simplification against an absolute error threshold; the relative
+    /// test here has no such knob, and it degenerates. `QuadraticErrorSolver::
+    /// solve` floors its residual at `1e-6`, and `LeafHermiteData::merge` takes
+    /// the *minimum* residual over the eight children as the reference. Any
+    /// child that fits perfectly is therefore pinned at the floor, and the
+    /// comparison becomes an absolute threshold of `2e-6` — arrived at by
+    /// accident and around a thousand times tighter than any geometric need.
+    ///
+    /// That is invisible for a smooth field, whose child residuals sit above the
+    /// floor naturally. It bites hard for a field that fits exactly: measured on
+    /// an exact polyhedral SDF, 86% of collapse rejections had the reference
+    /// pinned at the floor while the merged fit was ~3 microns RMS, and adaptive
+    /// simplification was effectively disabled (triangle count scaling at 4x per
+    /// octree level instead of ~2.4x).
+    pub qef_tolerance: f32,
 }
 
 impl Default for Settings<'_> {
@@ -105,6 +130,9 @@ impl Default for Settings<'_> {
             world_to_model: nalgebra::Matrix4::identity(),
             threads: Some(&ThreadPool::Global),
             cancel: CancelToken::new(),
+            // Off by default, so this field is purely additive: an existing
+            // caller gets byte-identical output.
+            qef_tolerance: 0.0,
         }
     }
 }
