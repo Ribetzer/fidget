@@ -773,15 +773,14 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
                 .zip(end.iter_mut())
                 .zip(out.chunks(EDGE_SEARCH_SIZE))
             {
-                // The search must be inside-to-outside
-                debug_assert!(search[0] < 0.0);
-                debug_assert!(search[EDGE_SEARCH_SIZE - 1] >= 0.0);
-                let frac = search
-                    .iter()
-                    .enumerate()
-                    .find(|(_i, v)| **v >= 0.0)
-                    .unwrap()
-                    .0;
+                // The search is inside-to-outside, and its two ends keep the
+                // sides they came with: they were found last round, and a
+                // field that reads a point a hair differently beside other
+                // points (one following its neighbours' answers) may give an
+                // end lying on the surface the other sign this time.
+                let frac = (1..EDGE_SEARCH_SIZE - 1)
+                    .find(|&i| search[i] >= 0.0)
+                    .unwrap_or(EDGE_SEARCH_SIZE - 1);
                 debug_assert!(frac > 0);
                 debug_assert!(frac < EDGE_SEARCH_SIZE);
 
