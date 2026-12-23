@@ -654,10 +654,11 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
             ) => unreachable!(),
         };
         debug_assert_eq!(out.len(), 8);
+        let corners: [f32; 8] = std::array::from_fn(|i| out[i]);
 
         // Build a mask of active corners, which determines cell
         // topology / vertex count / active edges / etc.
-        let mask = out
+        let mask = corners
             .iter()
             .enumerate()
             .filter(|(_i, v)| **v < 0.0)
@@ -675,6 +676,7 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
         // Start and endpoints in 3D space for intersection searches
         let mut start = [nalgebra::Vector3::zeros(); 12];
         let mut end = [nalgebra::Vector3::zeros(); 12];
+        let mut search = [EdgeSearch::default(); 12];
         let mut edge_count = 0;
 
         // Convert from the corner mask to start and end-points in 3D space,
@@ -712,51 +714,54 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
                 start[edge_count] = v;
                 v[axis.trailing_zeros() as usize] = b;
                 end[edge_count] = v;
+                search[edge_count] = EdgeSearch::new(
+                    corners[e.start().index()],
+                    corners[e.end().index()],
+                );
                 edge_count += 1;
             }
         }
         // Slice off the unused sections of the arrays
-        let start = &mut start[..edge_count]; // always inside
-        let end = &mut end[..edge_count]; // always outside
+        let start = &start[..edge_count]; // always inside
+        let end = &end[..edge_count]; // always outside
+        let search = &mut search[..edge_count];
 
-        // Scratch arrays for edge search
-        const EDGE_SEARCH_SIZE: usize = 16;
-        const EDGE_SEARCH_DEPTH: usize = 4;
-        let xs =
-            &mut [0.0; 12 * EDGE_SEARCH_SIZE][..edge_count * EDGE_SEARCH_SIZE];
-        let ys =
-            &mut [0.0; 12 * EDGE_SEARCH_SIZE][..edge_count * EDGE_SEARCH_SIZE];
-        let zs =
-            &mut [0.0; 12 * EDGE_SEARCH_SIZE][..edge_count * EDGE_SEARCH_SIZE];
+        // A step of `u16::MAX` along edge `i`, from its inside end
+        let along = |i: usize, t: u16| {
+            start[i].zip_map(&end[i], |a: u16, b: u16| {
+                if a == b {
+                    a
+                } else if b > a {
+                    t
+                } else {
+                    u16::MAX - t
+                }
+            })
+        };
 
-        // This part looks hairy, but it's just doing an N-ary search along each
-        // edge to find the intersection point.
-        for _ in 0..EDGE_SEARCH_DEPTH {
-            // Populate edge search arrays
-            let mut i = 0;
-            for (start, end) in start.iter().zip(end.iter()) {
-                for j in 0..EDGE_SEARCH_SIZE {
-                    let pos = ((start.map(|i| i as u32)
-                        * (EDGE_SEARCH_SIZE - j - 1) as u32)
-                        + (end.map(|i| i as u32) * j as u32))
-                        / ((EDGE_SEARCH_SIZE - 1) as u32);
-                    debug_assert!(pos.max() <= u16::MAX.into());
-
-                    let pos = cell.pos(pos.map(|p| p as u16));
-                    xs[i] = pos.x;
-                    ys[i] = pos.y;
-                    zs[i] = pos.z;
-                    i += 1;
+        // Find the crossing on every edge, one point on each per round
+        let mut xs = [0.0; 12];
+        let mut ys = [0.0; 12];
+        let mut zs = [0.0; 12];
+        loop {
+            let mut asked = arrayvec::ArrayVec::<(usize, u16), 12>::new();
+            for (i, s) in search.iter().enumerate() {
+                if let Some(t) = s.next() {
+                    let pos = cell.pos(along(i, t));
+                    let n = asked.len();
+                    (xs[n], ys[n], zs[n]) = (pos.x, pos.y, pos.z);
+                    asked.push((i, t));
                 }
             }
-            debug_assert_eq!(i, EDGE_SEARCH_SIZE * edge_count);
-
-            // Do the actual evaluation
+            let n = asked.len();
+            if n == 0 {
+                break;
+            }
             let out = match self.eval_float_slice.eval_raw(
                 eval.f_tape(&mut self.tape_storage),
-                xs,
-                ys,
-                zs,
+                &xs[..n],
+                &ys[..n],
+                &zs[..n],
                 self.world_to_model,
                 ShapeBulkEval::<F::FloatSliceEval>::var_value(self.vars),
             ) {
@@ -766,58 +771,19 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
                     | ShapeBulkEvalError::MismatchedVarSlices { .. },
                 ) => unreachable!(),
             };
-
-            // Update start and end positions based on evaluation
-            for ((start, end), search) in start
-                .iter_mut()
-                .zip(end.iter_mut())
-                .zip(out.chunks(EDGE_SEARCH_SIZE))
-            {
-                // The search must be inside-to-outside
-                debug_assert!(search[0] < 0.0);
-                debug_assert!(search[EDGE_SEARCH_SIZE - 1] >= 0.0);
-                let frac = search
-                    .iter()
-                    .enumerate()
-                    .find(|(_i, v)| **v >= 0.0)
-                    .unwrap()
-                    .0;
-                debug_assert!(frac > 0);
-                debug_assert!(frac < EDGE_SEARCH_SIZE);
-
-                let f = |frac| {
-                    ((start.map(|i| i as u32)
-                        * (EDGE_SEARCH_SIZE - frac - 1) as u32)
-                        + (end.map(|i| i as u32) * frac as u32))
-                        / ((EDGE_SEARCH_SIZE - 1) as u32)
-                };
-
-                let a = f(frac - 1);
-                let b = f(frac);
-
-                debug_assert!(a.max() <= u16::MAX.into());
-                debug_assert!(b.max() <= u16::MAX.into());
-                *start = a.map(|v| v as u16);
-                *end = b.map(|v| v as u16);
+            for (&(i, t), &v) in asked.iter().zip(out) {
+                search[i].found(t, v);
             }
         }
 
-        // Populate intersections to the average of start and end
         let intersections: arrayvec::ArrayVec<nalgebra::Vector3<u16>, 12> =
-            start
-                .iter()
-                .zip(end.iter())
-                .map(|(a, b)| {
-                    ((a.map(|v| v as u32) + b.map(|v| v as u32)) / 2)
-                        .map(|v| v as u16)
-                })
-                .collect();
+            (0..edge_count).map(|i| along(i, search[i].at())).collect();
 
-        let xs = &mut [Grad::from(0.0); 12 * EDGE_SEARCH_SIZE]
+        let xs = &mut [Grad::from(0.0); 12]
             [..intersections.len()];
-        let ys = &mut [Grad::from(0.0); 12 * EDGE_SEARCH_SIZE]
+        let ys = &mut [Grad::from(0.0); 12]
             [..intersections.len()];
-        let zs = &mut [Grad::from(0.0); 12 * EDGE_SEARCH_SIZE]
+        let zs = &mut [Grad::from(0.0); 12]
             [..intersections.len()];
 
         for (i, xyz) in intersections.iter().enumerate() {
@@ -1176,9 +1142,136 @@ impl LeafHermiteData {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+/// The search for where a field crosses zero along a cell's edge, in
+/// `1 / u16::MAX` of it from the edge's inside end
+///
+/// This is the ITP method (Oliveira and Takahashi 2020, "An Enhancement of the
+/// Bisection Method Average Performance Preserving Minmax Optimality"): the
+/// secant's guess, nudged toward the middle so that both ends close in, and
+/// held to within what bisection would have left by now. It asks for at most
+/// one point more than bisection's 16, and a handful where the field is nearly
+/// linear, as a distance is.
+///
+/// The two ends keep the sides they were found on, and are never asked about
+/// again: a field that reads a point on the surface a hair differently a second
+/// time cannot break the bracket.
+#[derive(Copy, Clone, Debug, Default)]
+struct EdgeSearch {
+    /// Farthest point known inside, and nearest known outside
+    a: u16,
+    b: u16,
+    /// The field there
+    fa: f32,
+    fb: f32,
+    /// How many points have been asked for
+    asked: i32,
+}
+
+impl EdgeSearch {
+    /// Bisection's steps over the whole edge, and one to spare (`n0 = 1`)
+    const MOST: i32 = 17;
+
+    fn new(fa: f32, fb: f32) -> Self {
+        Self {
+            a: 0,
+            b: u16::MAX,
+            fa,
+            fb,
+            asked: 0,
+        }
+    }
+
+    /// The next point to ask about, or `None` when the ends are neighbours
+    fn next(&self) -> Option<u16> {
+        let (a, b) = (f64::from(self.a), f64::from(self.b));
+        let wide = b - a;
+        if wide <= 1.0 {
+            return None;
+        }
+        let half = 0.5 * (a + b);
+        let (fa, fb) = (f64::from(self.fa), f64::from(self.fb));
+        let secant = (fb * a - fa * b) / (fb - fa);
+        // Bisect where there is no secant: an end with no finite value
+        let t = if secant.is_finite() {
+            // `κ₁ = 0.2 / (b − a)₀`, `κ₂ = 2`
+            let nudge = (0.2 / f64::from(u16::MAX) * wide * wide).max(1.0);
+            let toward = half - secant;
+            let t = if nudge <= toward.abs() {
+                secant + nudge * toward.signum()
+            } else {
+                half
+            };
+            // What bisection would still be allowed, less what is left
+            let slack =
+                0.5 * 2f64.powi(Self::MOST - self.asked) - 0.5 * wide;
+            if (t - half).abs() <= slack {
+                t
+            } else {
+                half - slack.max(0.0) * toward.signum()
+            }
+        } else {
+            half
+        };
+        Some((t.round() as u16).clamp(self.a + 1, self.b - 1))
+    }
+
+    /// Takes the field's value at the point asked for
+    fn found(&mut self, t: u16, v: f32) {
+        self.asked += 1;
+        if v < 0.0 {
+            (self.a, self.fa) = (t, v);
+        } else {
+            (self.b, self.fb) = (t, v);
+        }
+    }
+
+    /// The crossing, once the ends are neighbours
+    fn at(&self) -> u16 {
+        ((u32::from(self.a) + u32::from(self.b)) / 2) as u16
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// Every bracket closes on a crossing, within bisection's steps and one,
+    /// and a field nearly linear along the edge in a handful
+    #[test]
+    fn test_edge_search() {
+        let run = |f: &dyn Fn(f64) -> f64| {
+            let read = |t: u16| f(f64::from(t) / f64::from(u16::MAX)) as f32;
+            let mut s = EdgeSearch::new(read(0), read(u16::MAX));
+            assert!(s.fa < 0.0 && !(s.fb < 0.0));
+            while let Some(t) = s.next() {
+                assert!(s.a < t && t < s.b);
+                s.found(t, read(t));
+                assert!(s.asked <= EdgeSearch::MOST, "{s:?}");
+            }
+            assert_eq!(s.b - s.a, 1);
+            assert!(read(s.a) < 0.0 && !(read(s.b) < 0.0), "{s:?}");
+            s.asked
+        };
+        let mut most = 0;
+        for i in 0..200 {
+            let r = (f64::from(i) + 0.5) / 200.0;
+            // A plane, and a sphere's surface half a cell to ten cells round
+            most = most.max(run(&|t| t - r));
+            for radius in [0.5, 1.0, 10.0] {
+                most = most
+                    .max(run(&|t| (t - r + radius).hypot(0.1 * radius) - (radius).hypot(0.1 * radius)));
+            }
+            // A crease, a step, a flat run up to the surface, an end that is
+            // not a number and one that is infinite: slower, never wrong
+            run(&|t| (t - r).max(20.0 * (t - r)));
+            run(&|t| if t < r { -1e-6 } else { 1e6 });
+            run(&|t| (t - r).powi(9));
+            run(&|t| if t > 0.999 { f64::NAN } else { t - r });
+            run(&|t| if t > 0.999 { f64::INFINITY } else { t - r });
+            run(&|t| if t < 0.001 { f64::NEG_INFINITY } else { t - r });
+        }
+        assert!(most <= 8, "{most} points along a smooth edge");
+    }
     use crate::types::{Edge, X, Y, Z};
     use fidget_core::{
         context::{Context, Tree},
