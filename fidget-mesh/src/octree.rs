@@ -34,7 +34,7 @@ pub struct Octree {
 
     /// `Settings::qef_tolerance`, carried here because `try_collapse` hangs off
     /// `Octree` rather than off the builder that holds the settings. Zero
-    /// disables the absolute test.
+    /// disables the absolute test, and less than zero every collapse.
     pub(crate) qef_tol: f32,
 }
 
@@ -152,9 +152,13 @@ impl Octree {
                         if !builder.recurse(eval, local_cell, &mut hermite) {
                             return None;
                         }
+                        // The next task of this builder's has the same tolerance
                         let octree = std::mem::replace(
                             &mut builder.octree,
-                            Octree::new(),
+                            Octree {
+                                qef_tol: settings.qef_tolerance,
+                                ..Octree::new()
+                            },
                         );
                         Some(Output {
                             octree,
@@ -326,6 +330,9 @@ impl Octree {
         hermite_data: [LeafHermiteData; 8],
         hermite: &mut LeafHermiteData, // output
     ) -> Option<Leaf<3>> {
+        if self.qef_tol < 0.0 {
+            return None;
+        }
         let mask = self.collapsible(index)?;
         *hermite = LeafHermiteData::merge(hermite_data)?;
 
@@ -1704,6 +1711,27 @@ mod test {
                 "failed to collapse octree with threads: {:?}",
                 threads.map(|t| t.thread_count())
             );
+        }
+    }
+
+    #[test]
+    fn test_negative_tolerance_never_collapses() {
+        // A plane fits perfectly, so its cells merge into a single leaf, which
+        // has no edge inside the region to make a triangle around.
+        let shape = tree_to_shape(Tree::z() - 0.1);
+
+        for threads in [None, Some(&ThreadPool::Global)] {
+            // Four triangles around each of the edges inside, by its crossing
+            for (qef_tolerance, triangles) in [(0.0, 0), (-1.0, 7 * 7 * 4)] {
+                let settings = Settings {
+                    depth: 3,
+                    threads,
+                    qef_tolerance,
+                    ..Default::default()
+                };
+                let octree = Octree::build(&shape, &settings).unwrap();
+                assert_eq!(octree.walk_dual().triangles.len(), triangles);
+            }
         }
     }
 

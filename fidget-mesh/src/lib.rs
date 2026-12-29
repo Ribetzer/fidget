@@ -104,6 +104,8 @@ pub struct Settings<'a> {
     /// A cell collapses when the merged QEF fits its intersections to within
     /// this RMS distance, in addition to the existing relative test. **Zero
     /// disables it**, which reproduces the previous behaviour exactly.
+    /// **Below zero, no cell collapses at all**: the mesh is as fine
+    /// everywhere, and that of a part of a flat face still covers it.
     ///
     /// WHY THIS EXISTS. Ju et al. 2002 §4 and Manifold Dual Contouring §V both
     /// specify simplification against an absolute error threshold; the relative
