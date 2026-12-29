@@ -1166,12 +1166,17 @@ impl LeafHermiteData {
 /// The search for where a field crosses zero along a cell's edge, in
 /// `1 / u16::MAX` of it from the edge's inside end
 ///
-/// This is the ITP method (Oliveira and Takahashi 2020, "An Enhancement of the
-/// Bisection Method Average Performance Preserving Minmax Optimality"): the
-/// secant's guess, nudged toward the middle so that both ends close in, and
-/// held to within what bisection would have left by now. It asks for at most
-/// one point more than bisection's 16, and a handful where the field is nearly
-/// linear, as a distance is.
+/// This is regula falsi with Anderson and Björck's weights (1973, "A new high
+/// order method of regula falsi type for computing a root of an equation").
+/// Each point asked for is where the line through the two ends crosses. When
+/// two in a row fall on one side, the end they left behind is taken for nearer
+/// to zero than it is, by as much as the last of them showed the line to be
+/// out, so that the next falls past the crossing and both ends close in.
+///
+/// That holds at a crease too, which most crossings of a solid's face are: a
+/// distance whose root is guarded, `√(d² + ε²) − ε`, is next to flat just
+/// outside the face. A linear field takes two points, a smooth one four or
+/// five, and such a face five to eight.
 ///
 /// The two ends keep the sides they were found on, and are never asked about
 /// again: a field that reads a point on the surface a hair differently a second
@@ -1181,16 +1186,19 @@ struct EdgeSearch {
     /// Farthest point known inside, and nearest known outside
     a: u16,
     b: u16,
-    /// The field there
+    /// The field there, or less where the end has been left behind
     fa: f32,
     fb: f32,
+    /// Whether the last point asked for was inside
+    last: Option<bool>,
     /// How many points have been asked for
-    asked: i32,
+    asked: u32,
 }
 
 impl EdgeSearch {
-    /// Bisection's steps over the whole edge, and one to spare (`n0 = 1`)
-    const MOST: i32 = 17;
+    /// Points taken off the line, before what is left is halved at each: a
+    /// field that is all but a step takes these and 16 more
+    const LINES: u32 = 14;
 
     fn new(fa: f32, fb: f32) -> Self {
         Self {
@@ -1198,40 +1206,23 @@ impl EdgeSearch {
             b: u16::MAX,
             fa,
             fb,
-            asked: 0,
+            ..Default::default()
         }
     }
 
     /// The next point to ask about, or `None` when the ends are neighbours
     fn next(&self) -> Option<u16> {
-        let (a, b) = (f64::from(self.a), f64::from(self.b));
-        let wide = b - a;
-        if wide <= 1.0 {
+        if self.b - self.a <= 1 {
             return None;
         }
-        let half = 0.5 * (a + b);
+        let (a, b) = (f64::from(self.a), f64::from(self.b));
         let (fa, fb) = (f64::from(self.fa), f64::from(self.fb));
-        let secant = (fb * a - fa * b) / (fb - fa);
-        // Bisect where there is no secant: an end with no finite value
-        let t = if secant.is_finite() {
-            // `κ₁ = 0.2 / (b − a)₀`, `κ₂ = 2`
-            let nudge = (0.2 / f64::from(u16::MAX) * wide * wide).max(1.0);
-            let toward = half - secant;
-            let t = if nudge <= toward.abs() {
-                secant + nudge * toward.signum()
-            } else {
-                half
-            };
-            // What bisection would still be allowed, less what is left
-            let slack =
-                0.5 * 2f64.powi(Self::MOST - self.asked) - 0.5 * wide;
-            if (t - half).abs() <= slack {
-                t
-            } else {
-                half - slack.max(0.0) * toward.signum()
-            }
+        let line = (fb * a - fa * b) / (fb - fa);
+        // There is no line from an end with no finite value
+        let t = if self.asked < Self::LINES && line.is_finite() {
+            line
         } else {
-            half
+            0.5 * (a + b)
         };
         Some((t.round() as u16).clamp(self.a + 1, self.b - 1))
     }
@@ -1239,11 +1230,17 @@ impl EdgeSearch {
     /// Takes the field's value at the point asked for
     fn found(&mut self, t: u16, v: f32) {
         self.asked += 1;
-        if v < 0.0 {
-            (self.a, self.fa) = (t, v);
+        let inside = v < 0.0;
+        let (end, was, left) = if inside {
+            (&mut self.a, &mut self.fa, &mut self.fb)
         } else {
-            (self.b, self.fb) = (t, v);
+            (&mut self.b, &mut self.fb, &mut self.fa)
+        };
+        if self.last.replace(inside) == Some(inside) {
+            let weight = 1.0 - v / *was;
+            *left *= if weight > 0.0 { weight } else { 0.5 };
         }
+        (*end, *was) = (t, v);
     }
 
     /// The crossing, once the ends are neighbours
@@ -1256,8 +1253,8 @@ impl EdgeSearch {
 mod test {
     use super::*;
 
-    /// Every bracket closes on a crossing, within bisection's steps and one,
-    /// and a field nearly linear along the edge in a handful
+    /// Every bracket closes on a crossing, in a few points along a smooth field
+    /// or a guarded distance, and in a bounded number whatever the field
     #[test]
     fn test_edge_search() {
         let run = |f: &dyn Fn(f64) -> f64| {
@@ -1267,20 +1264,29 @@ mod test {
             while let Some(t) = s.next() {
                 assert!(s.a < t && t < s.b);
                 s.found(t, read(t));
-                assert!(s.asked <= EdgeSearch::MOST, "{s:?}");
+                assert!(s.asked <= EdgeSearch::LINES + 16, "{s:?}");
             }
             assert_eq!(s.b - s.a, 1);
             assert!(read(s.a) < 0.0 && !(read(s.b) < 0.0), "{s:?}");
             s.asked
         };
-        let mut most = 0;
+        let (mut plane, mut round, mut guarded) = (0, vec![], vec![]);
         for i in 0..200 {
             let r = (f64::from(i) + 0.5) / 200.0;
-            // A plane, and a sphere's surface half a cell to ten cells round
-            most = most.max(run(&|t| t - r));
+            plane = plane.max(run(&|t| t - r));
+            // A sphere's surface, half a cell to ten cells round
             for radius in [0.5, 1.0, 10.0] {
-                most = most
-                    .max(run(&|t| (t - r + radius).hypot(0.1 * radius) - (radius).hypot(0.1 * radius)));
+                let to = |t: f64| (t - r + radius).hypot(0.1 * radius);
+                round.push(run(&|t| to(t) - to(r)));
+            }
+            // A face whose distance is guarded on one side of it or the other,
+            // by a fourteen-thousandth to a three-thousandth of the cell
+            for guard in [7e-5, 3.6e-4] {
+                let flat = |d: f64| d.hypot(guard) - guard;
+                guarded
+                    .push(run(&|t| if t > r { flat(t - r) } else { t - r }));
+                guarded
+                    .push(run(&|t| if t < r { -flat(r - t) } else { t - r }));
             }
             // A crease, a step, a flat run up to the surface, an end that is
             // not a number and one that is infinite: slower, never wrong
@@ -1291,7 +1297,13 @@ mod test {
             run(&|t| if t > 0.999 { f64::INFINITY } else { t - r });
             run(&|t| if t < 0.001 { f64::NEG_INFINITY } else { t - r });
         }
-        assert!(most <= 8, "{most} points along a smooth edge");
+        let mean = |n: &[u32]| {
+            f64::from(n.iter().sum::<u32>()) / n.len() as f64
+        };
+        let most = |n: &[u32]| n.iter().copied().max();
+        assert!(plane <= 3, "{plane} points along a linear field");
+        assert!(mean(&round) < 4.0 && most(&round) <= Some(5));
+        assert!(mean(&guarded) < 6.0 && most(&guarded) <= Some(10));
     }
     use crate::types::{Edge, X, Y, Z};
     use fidget_core::{
