@@ -912,7 +912,12 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
                     }
                     m
                 };
-                let pos = if over <= MAX_VERT_OVERSHOOT || !over.is_finite() {
+                let most = if self.octree.qef_tol < 0.0 {
+                    MAX_VERT_OVERSHOOT_TO_MEASURE
+                } else {
+                    MAX_VERT_OVERSHOOT
+                };
+                let pos = if over <= most || !over.is_finite() {
                     pos
                 } else {
                     // The mass point is the centroid of this cell's own surface
@@ -990,6 +995,15 @@ const QEF_ERR_EMPTY: f32 = -1.0;
 /// error 0.188mm against 0.240mm at 1.0. Not tuned finer than that on purpose —
 /// below ~0.3 it would be fitting to a single fixture.
 const MAX_VERT_OVERSHOOT: f32 = 0.5;
+
+/// The same for a mesh to measure by (`Settings::qef_tolerance` below zero).
+///
+/// Its vertices are to be on the surface, wherever that is. An edge that clips
+/// a cell, with a crossing of each of its faces inside, is up to 0.5 of a cell
+/// past it in 2D where the faces are square to each other, more in 3D, and more
+/// again for a sharper edge: `0.5 / tan(angle / 2)`. The fallback, the middle of
+/// the crossings, is under the edge by 0.35 of a cell.
+const MAX_VERT_OVERSHOOT_TO_MEASURE: f32 = 2.0;
 
 /// This QEF is known to be invalid and should be disregarded
 const QEF_ERR_INVALID: f32 = -2.0;
@@ -1732,6 +1746,40 @@ mod test {
                 let octree = Octree::build(&shape, &settings).unwrap();
                 assert_eq!(octree.walk_dual().triangles.len(), triangles);
             }
+        }
+    }
+
+    #[test]
+    fn test_negative_tolerance_keeps_vertices_on_the_edges() {
+        // A box turned about, whose field is exact on its faces: a vertex by an
+        // edge or a corner is on it, though that is past the vertex's cell.
+        for (a, b) in (1..20).map(|k| (0.37 * k as f32, 0.61 * k as f32)) {
+            let (x, y, z) = Tree::axes();
+            let (u, v) = (
+                x.clone() * a.cos() + y.clone() * a.sin(),
+                y * a.cos() - x * a.sin(),
+            );
+            let (v, w) = (
+                v.clone() * b.cos() + z.clone() * b.sin(),
+                z * b.cos() - v * b.sin(),
+            );
+            let field = (u.abs() - 0.6).max(v.abs() - 0.5).max(w.abs() - 0.4);
+            let shape = tree_to_shape(field.clone());
+            let settings = Settings {
+                depth: 5,
+                qef_tolerance: -1.0,
+                ..Default::default()
+            };
+            let mesh = Octree::build(&shape, &settings).unwrap().walk_dual();
+            let mut eval = VmShape::new_point_eval();
+            let vm = VmShape::from(field);
+            let tape = vm.point_tape(Default::default());
+            let off = mesh
+                .vertices
+                .iter()
+                .map(|p| eval.eval(&tape, p.x, p.y, p.z).unwrap().0.abs())
+                .fold(0.0f32, f32::max);
+            assert!(off < 1e-5, "{off} off, turned by {a} and {b}");
         }
     }
 
