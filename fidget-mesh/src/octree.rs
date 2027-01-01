@@ -820,9 +820,12 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
                 | ShapeBulkEvalError::MismatchedVarSlices { .. },
             ) => unreachable!(),
         };
+        let grads: arrayvec::ArrayVec<Grad, 12> =
+            grads.iter().copied().collect();
 
         let mut verts: arrayvec::ArrayVec<_, 4> = arrayvec::ArrayVec::new();
         let mut i = 0;
+        let mut moved = false;
         for vs in CELL_TO_VERT_TO_EDGES[mask.index()].iter() {
             let mut force_point = None;
             let mut qef = QuadraticErrorSolver::new();
@@ -922,12 +925,42 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
                         .unwrap();
                     pos = at[nearest];
                 }
+                if self.octree.qef_tol >= 0.0 {
+                    let ways: arrayvec::ArrayVec<_, 12> = vs
+                        .iter()
+                        .map(|e| {
+                            let i = e.to_undirected().index();
+                            hermite_cell.intersections[i].grad.xyz()
+                        })
+                        .collect();
+                    let sum: nalgebra::Vector3<f32> =
+                        ways.iter().map(|g| g.normalize()).sum();
+                    let turns = ways.iter().any(|g| {
+                        g.dot(&sum) < NEARLY_FLAT * g.norm() * sum.norm()
+                    });
+                    if turns {
+                        let g = ways.iter().map(|g| g.norm()).sum::<f32>()
+                            / ways.len() as f32;
+                        let on = self.onto_shape(pos, &cell, g);
+                        // Not onto another part of it, by the next cell's
+                        let far = over(&pos).max(MAX_VERT_OVERSHOOT);
+                        if on.pos != pos.pos && over(&on) <= far {
+                            moved = true;
+                            pos = on;
+                        }
+                    }
+                }
                 verts.push(pos);
 
                 // We overwrite the error here, because it's only used when
                 // collapsing cells, which only occurs if there's a single
                 // vertex; last-error-wins works fine in that case.
                 hermite_cell.qef_err = err;
+                // The planes of a cell merged from this one would meet where
+                // these do, off the shape.
+                if moved {
+                    hermite_cell.qef_err = QEF_ERR_INVALID;
+                }
             }
         }
 
@@ -940,6 +973,69 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
         );
 
         Cell::Leaf(Leaf { mask, index })
+    }
+
+    /// Moves a leaf's vertex onto the shape where it is well off it
+    ///
+    /// Two faces of a cell may be the sides of a ridge whose flat top is too
+    /// narrow for a corner of the grid to be in it. Their planes meet above the
+    /// top, and so that is where their QEF has its vertex. The shape's field
+    /// says how far off it is and which way. A vertex on an edge reads zero and
+    /// stays, as does one a little off a curve ([`MAX_VERT_OFF`]).
+    ///
+    /// `slope` is how fast the field grows at the crossings.
+    fn onto_shape(
+        &mut self,
+        mut pos: CellVertex<3>,
+        cell: &CellIndex<3>,
+        slope: f32,
+    ) -> CellVertex<3> {
+        let w = (0..3).fold(f32::INFINITY, |w, a| {
+            let b = cell.bounds.bounds[a];
+            w.min(b.upper() - b.lower())
+        });
+        let Ok(off) = self.eval_float_slice.eval_raw(
+            self.whole.f_tape(&mut self.tape_storage),
+            &[pos.pos.x],
+            &[pos.pos.y],
+            &[pos.pos.z],
+            self.world_to_model,
+            ShapeBulkEval::<F::FloatSliceEval>::var_value(self.vars),
+        ) else {
+            unreachable!()
+        };
+        if !(off[0].abs() > MAX_VERT_OFF * w * slope) {
+            return pos;
+        }
+        let mut best = (off[0].abs(), pos);
+        for _ in 0..4 {
+            let p = pos.pos;
+            let Ok(out) = self.eval_grad_slice.eval_raw(
+                self.whole.g_tape(&mut self.tape_storage),
+                &[Grad::new(p.x, 1.0, 0.0, 0.0)],
+                &[Grad::new(p.y, 0.0, 1.0, 0.0)],
+                &[Grad::new(p.z, 0.0, 0.0, 1.0)],
+                self.world_to_model,
+                ShapeBulkEval::<F::GradSliceEval>::var_value(self.vars),
+            ) else {
+                unreachable!()
+            };
+            let d: nalgebra::Vector4<f32> = out[0].into();
+            if d.w.abs() < best.0 {
+                best = (d.w.abs(), pos);
+            }
+            let g = d.xyz();
+            let step = g * (-d.w / g.norm_squared());
+            // No gradient, or a field that is far from a distance here.
+            if !(step.norm() <= MAX_EDGE_OVERSHOOT * w) {
+                break;
+            }
+            if step.norm() < 1e-3 * w {
+                break;
+            }
+            pos.pos += step;
+        }
+        best.1
     }
 }
 
@@ -990,6 +1086,20 @@ const MAX_VERT_OVERSHOOT: f32 = 0.5;
 /// to 0.5 of a cell past it in 2D where the faces are square to each other, more
 /// in 3D, and more again for a sharper edge: `0.5 / tan(angle / 2)`.
 const MAX_EDGE_OVERSHOOT: f32 = 2.0;
+
+/// How far off the shape a leaf's vertex may be, in cell widths, before it is
+/// moved onto it.
+///
+/// Over a curve of radius `r` the QEF has its vertex about `w^2 / 8r` out, for
+/// a cell of `w`, and there it does better than on it: the triangles between
+/// cut as far under the curve. This is that of a curve of 1.25 cells.
+const MAX_VERT_OFF: f32 = 0.1;
+
+/// The cosine between a leaf's crossings' directions and their mean past which
+/// its vertex can be no further off than that: two planes that meet over half a
+/// cell, each turned by 12 degrees from the line between, are 0.1 of it apart
+/// there.
+const NEARLY_FLAT: f32 = 0.978;
 
 /// This QEF is known to be invalid and should be disregarded
 const QEF_ERR_INVALID: f32 = -2.0;
@@ -1452,10 +1562,12 @@ mod test {
                 edge_count += 1;
             } else {
                 // The sphere looks like a box at this sampling depth, since the
-                // edge intersections are all axis-aligned; we'll check that
-                // corner vertices are all at [±0.2, ±0.2, ±0.2]
+                // edge intersections are all axis-aligned: their planes meet at
+                // [±0.2, ±0.2, ±0.2], which is well off it, so each is moved
+                // onto it, the nearest way
+                let r = 0.2 / 3f32.sqrt();
                 assert!(
-                    (v.abs() - nalgebra::Vector3::new(0.2, 0.2, 0.2)).norm()
+                    (v.abs() - nalgebra::Vector3::new(r, r, r)).norm()
                         < 2.0 / 65535.0,
                     "cell vertex {v:?} is not at expected position"
                 );
@@ -1655,8 +1767,9 @@ mod test {
         assert!(octree.collapsible(0).is_none());
 
         // If we have a single corner sphere, then the builder will collapse the
-        // branch for us, leaving just a leaf.
-        let shape = tree_to_shape(sphere([-1.0; 3], 0.1));
+        // branch for us, leaving just a leaf.  (Were it larger beside a cell, its
+        // vertex would be moved onto it, and its cell would not be merged.)
+        let shape = tree_to_shape(sphere([-1.0; 3], 0.01));
         let octree = Octree::build(&shape, &depth1_single_thread()).unwrap();
         assert!(matches!(octree.root, Cell::Leaf { .. }));
 
@@ -1791,6 +1904,35 @@ mod test {
             };
             // 0.47 if it were left where they meet, in a cell 2 wide
             assert!(off < 0.3, "{off} off in saddle {i}");
+        }
+    }
+
+    #[test]
+    fn test_ridge_keeps_its_narrow_top() {
+        // A ridge of 60 degrees with a flat top 0.6 of a cell wide, turned about:
+        // between two corners of the grid its sides meet 0.5 of a cell up.
+        for (a, b) in (1..20).map(|k| (0.37 * k as f32, 0.61 * k as f32)) {
+            let (x, y, z) = Tree::axes();
+            let (u, v) = (
+                x.clone() * a.cos() + y.clone() * a.sin(),
+                y * a.cos() - x * a.sin(),
+            );
+            let (v, w) = (
+                v.clone() * b.cos() + z.clone() * b.sin(),
+                z * b.cos() - v * b.sin(),
+            );
+            let (sin, cos) = 30f32.to_radians().sin_cos();
+            let (cell, up) = (1.0 / 8.0, 0.35);
+            let side =
+                v.abs() * cos + (w.clone() - up) * sin - 0.3 * cell * cos;
+            let field =
+                side.max(w.clone() - up).max(-w - 0.4).max(u.abs() - 0.6);
+            let off = furthest_vertex(field, 4, 0.0);
+            assert!(
+                off < 0.11 * cell,
+                "{} of a cell off, turned by {a} and {b}",
+                off / cell
+            );
         }
     }
 
