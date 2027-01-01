@@ -786,12 +786,9 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
         let intersections: arrayvec::ArrayVec<nalgebra::Vector3<u16>, 12> =
             (0..edge_count).map(|i| along(i, search[i].at())).collect();
 
-        let xs = &mut [Grad::from(0.0); 12]
-            [..intersections.len()];
-        let ys = &mut [Grad::from(0.0); 12]
-            [..intersections.len()];
-        let zs = &mut [Grad::from(0.0); 12]
-            [..intersections.len()];
+        let xs = &mut [Grad::from(0.0); 12][..intersections.len()];
+        let ys = &mut [Grad::from(0.0); 12][..intersections.len()];
+        let zs = &mut [Grad::from(0.0); 12][..intersections.len()];
 
         for (i, xyz) in intersections.iter().enumerate() {
             let pos = cell.pos(*xyz);
@@ -849,85 +846,69 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
             if let Some(pos) = force_point {
                 verts.push(CellVertex { pos });
             } else {
-                let (pos, err) = qef.solve();
-                // Constrain the QEF solution to its own cell.
+                // A vertex belongs in its cell, or not far out of it. The QEF is
+                // near-singular where the surface in the cell is nearly flat, and
+                // its minimum may then be anywhere: 15 cells off, measured on an
+                // exact polyhedral SDF. But an edge or a corner that clips the
+                // cell, with crossings of each of its faces on the cell's edges,
+                // truly is outside it, and that is where the vertex should be
+                // (`test_cone_vert`). Ju et al. 2002 and Schaefer, Ju and Warren
+                // 2007 leave such a vertex out there or pull it into the cell,
+                // which takes the edge off the shape.
                 //
-                // The quadratic is near-singular whenever the surface inside a
-                // cell is close to planar, and `solve()`'s own comment says what
-                // follows: "if the value is too small, then we incorrectly pick
-                // high-rank solutions, which may shoot vertices out of their
-                // cells in near-planar situations". The rank cutoff mitigates
-                // that but cannot remove it, because whether a nearly-zero
-                // singular value is noise or signal is not decidable from the
-                // matrix alone.
-                //
-                // Collapse already refuses a vertex that escapes its cell (see
-                // `!cell.bounds.contains(pos)` above), so the invariant is
-                // clearly intended -- leaves simply never enforced it. Ju et al.
-                // 2002 clamp for this reason, and the clamped point remains the
-                // constrained minimiser of the quadratic to within the usual
-                // box-QP approximation.
-                //
-                // Unobservable for smooth fields, whose gradients carry enough
-                // floating-point variation to keep the system conditioned. It
-                // matters for an EXACT polyhedral SDF, where every cell across a
-                // face has bit-identical normals and every cell along an edge is
-                // near-degenerate: unconstrained, that put vertices up to 4.45mm
-                // outside a 0.30mm cell and poisoned the collapse test badly
-                // enough to disable adaptivity altogether.
-                //
-                // FALL BACK TO THE MASS POINT rather than clamping per axis.
-                // Both keep the vertex in the cell, but clamping is worse than
-                // it looks: a solution that lies ON the surface but outside the
-                // cell gets dragged OFF the surface by the axis clamp, which
-                // measurably degrades flat faces the plain solver got exactly
-                // right. The mass point has neither problem -- it is the
-                // centroid of this cell's own surface crossings, so it lies
-                // inside the cell by convexity (an average of points on the
-                // cell's edges) and, for a planar surface through the cell,
-                // exactly on that plane.
-                // BOUND THE OVERSHOOT; do not require containment.
-                //
-                // A sharp feature's true position is legitimately OUTSIDE its
-                // own cell — `test_cone_vert` asserts exactly that for a cone
-                // apex at (1.2, 1.3, 1.4) in a [-1, 1] cell, and placing it
-                // there is correct. An earlier version of this fix required
-                // containment and broke that test: it cannot distinguish a
-                // genuine feature just beyond the boundary from a degenerate
-                // solve that shot the vertex into the next postcode.
-                //
-                // Overshoot measured in cell widths does distinguish them. The
-                // cone apex overshoots by 0.2 of a cell; the near-singular
-                // solves this guards against overshot by 15 (4.45mm out of a
-                // 0.30mm cell, measured on an exact polyhedral SDF). One cell
-                // width sits an order of magnitude clear of both.
-                let over = {
-                    let b = &cell.bounds.bounds;
-                    let mut m = 0.0f32;
-                    for a in 0..3 {
-                        let (lo, hi) = (b[a].lower(), b[a].upper());
-                        let w = (hi - lo).max(f32::MIN_POSITIVE);
+                // The shape itself tells the two apart: the one is on it and the
+                // other is not. So where the vertex is far out, it is found again
+                // from fewer planes, which leaves it on the edge but not at a
+                // corner, or on the face but not at an edge, and last of all as the
+                // mass point, the middle of the crossings; and the one the shape's
+                // field is nearest to zero at is taken. Clamping each axis
+                // instead would take it off the surface.
+                let over = |pos: &CellVertex<3>| {
+                    (0..3).fold(0.0f32, |m, a| {
+                        let b = cell.bounds.bounds[a];
+                        let w = (b.upper() - b.lower()).max(f32::MIN_POSITIVE);
                         let p = pos.pos[a];
-                        m = m.max(((lo - p).max(0.0).max(p - hi)) / w);
-                    }
-                    m
+                        m.max((b.lower() - p).max(p - b.upper()) / w)
+                    })
                 };
-                let most = if self.octree.qef_tol < 0.0 {
-                    MAX_VERT_OVERSHOOT_TO_MEASURE
-                } else {
-                    MAX_VERT_OVERSHOOT
-                };
-                let pos = if over <= most || !over.is_finite() {
-                    pos
-                } else {
-                    // The mass point is the centroid of this cell's own surface
-                    // crossings, so it is inside the cell by convexity and, for
-                    // a planar surface, exactly on the plane. Preferred over an
-                    // axis clamp, which drags a vertex that lies ON the surface
-                    // off it and measurably degrades flat faces.
+                let (mut pos, err, mut rank) = qef.solve_from(3);
+                if over(&pos) > MAX_VERT_OVERSHOOT {
                     let mp = qef.mass_point();
-                    CellVertex { pos: mp.xyz() / mp.w }
-                };
+                    let mut at = arrayvec::ArrayVec::<_, 4>::new();
+                    at.push(CellVertex {
+                        pos: mp.xyz() / mp.w,
+                    });
+                    while rank > 0 {
+                        if over(&pos) <= MAX_EDGE_OVERSHOOT {
+                            at.push(pos);
+                        }
+                        (pos, _, rank) = qef.solve_from(rank - 1);
+                    }
+                    let at_axis = |a: usize| at.iter().map(move |v| v.pos[a]);
+                    let [xs, ys, zs] = [0, 1, 2].map(|a| {
+                        at_axis(a).collect::<arrayvec::ArrayVec<f32, 4>>()
+                    });
+                    let off = match self.eval_float_slice.eval_raw(
+                        eval.f_tape(&mut self.tape_storage),
+                        &xs,
+                        &ys,
+                        &zs,
+                        self.world_to_model,
+                        ShapeBulkEval::<F::FloatSliceEval>::var_value(
+                            self.vars,
+                        ),
+                    ) {
+                        Ok(v) => v,
+                        Err(
+                            ShapeBulkEvalError::MissingVar(..)
+                            | ShapeBulkEvalError::MismatchedVarSlices { .. },
+                        ) => unreachable!(),
+                    };
+                    let nearest = (0..at.len())
+                        .min_by(|&i, &j| off[i].abs().total_cmp(&off[j].abs()))
+                        .unwrap();
+                    pos = at[nearest];
+                }
                 verts.push(pos);
 
                 // We overwrite the error here, because it's only used when
@@ -982,28 +963,18 @@ pub(crate) struct LeafHermiteData {
 /// This QEF is not populated
 const QEF_ERR_EMPTY: f32 = -1.0;
 
-/// How far outside its own cell a leaf vertex may land, in cell widths.
+/// How far outside its own cell a leaf vertex may land unasked, in cell widths.
 ///
-/// The job is to separate a legitimate sharp feature from a near-singular solve,
-/// and the two are far apart: `test_cone_vert`'s apex overshoots by **0.2**,
-/// while the degenerate solves this guards against overshoot by **15** (4.45mm
-/// out of a 0.30mm cell, measured on an exact polyhedral SDF). Anything in
-/// roughly [0.3, 5] separates them.
-///
-/// 0.5 keeps 2.5x headroom over the only legitimate case anyone has produced,
-/// stays 30x clear of the failure, and measured best on accuracy: p99 surface
-/// error 0.188mm against 0.240mm at 1.0. Not tuned finer than that on purpose —
-/// below ~0.3 it would be fitting to a single fixture.
+/// The cone of `test_cone_vert` has its tip 0.2 out; the solves this guards
+/// against are 15 out.
 const MAX_VERT_OVERSHOOT: f32 = 0.5;
 
-/// The same for a mesh to measure by (`Settings::qef_tolerance` below zero).
+/// And where the shape's field says that it is on an edge.
 ///
-/// Its vertices are to be on the surface, wherever that is. An edge that clips
-/// a cell, with a crossing of each of its faces inside, is up to 0.5 of a cell
-/// past it in 2D where the faces are square to each other, more in 3D, and more
-/// again for a sharper edge: `0.5 / tan(angle / 2)`. The fallback, the middle of
-/// the crossings, is under the edge by 0.35 of a cell.
-const MAX_VERT_OVERSHOOT_TO_MEASURE: f32 = 2.0;
+/// An edge that clips a cell, with a crossing of each of its faces inside, is up
+/// to 0.5 of a cell past it in 2D where the faces are square to each other, more
+/// in 3D, and more again for a sharper edge: `0.5 / tan(angle / 2)`.
+const MAX_EDGE_OVERSHOOT: f32 = 2.0;
 
 /// This QEF is known to be invalid and should be disregarded
 const QEF_ERR_INVALID: f32 = -2.0;
@@ -1283,8 +1254,7 @@ mod test {
             // by a fourteen-thousandth to a three-thousandth of the cell
             for guard in [7e-5, 3.6e-4] {
                 let flat = |d: f64| d.hypot(guard) - guard;
-                guarded
-                    .push(run(&|t| if t > r { flat(t - r) } else { t - r }));
+                guarded.push(run(&|t| if t > r { flat(t - r) } else { t - r }));
                 guarded
                     .push(run(&|t| if t < r { -flat(r - t) } else { t - r }));
             }
@@ -1297,9 +1267,8 @@ mod test {
             run(&|t| if t > 0.999 { f64::INFINITY } else { t - r });
             run(&|t| if t < 0.001 { f64::NEG_INFINITY } else { t - r });
         }
-        let mean = |n: &[u32]| {
-            f64::from(n.iter().sum::<u32>()) / n.len() as f64
-        };
+        let mean =
+            |n: &[u32]| f64::from(n.iter().sum::<u32>()) / n.len() as f64;
         let most = |n: &[u32]| n.iter().copied().max();
         assert!(plane <= 3, "{plane} points along a linear field");
         assert!(mean(&round) < 4.0 && most(&round) <= Some(5));
@@ -1762,7 +1731,7 @@ mod test {
     }
 
     #[test]
-    fn test_negative_tolerance_keeps_vertices_on_the_edges() {
+    fn test_vertices_are_on_the_edges() {
         // A box turned about, whose field is exact on its faces: a vertex by an
         // edge or a corner is on it, though that is past the vertex's cell.
         for (a, b) in (1..20).map(|k| (0.37 * k as f32, 0.61 * k as f32)) {
@@ -1776,23 +1745,57 @@ mod test {
                 z * b.cos() - v * b.sin(),
             );
             let field = (u.abs() - 0.6).max(v.abs() - 0.5).max(w.abs() - 0.4);
-            let shape = tree_to_shape(field.clone());
-            let settings = Settings {
-                depth: 5,
-                qef_tolerance: -1.0,
-                ..Default::default()
-            };
-            let mesh = Octree::build(&shape, &settings).unwrap().walk_dual();
-            let mut eval = VmShape::new_point_eval();
-            let vm = VmShape::from(field);
-            let tape = vm.point_tape(Default::default());
-            let off = mesh
-                .vertices
-                .iter()
-                .map(|p| eval.eval(&tape, p.x, p.y, p.z).unwrap().0.abs())
-                .fold(0.0f32, f32::max);
-            assert!(off < 1e-5, "{off} off, turned by {a} and {b}");
+            // Whether flat cells are merged or none are
+            for qef_tolerance in [0.0, -1.0] {
+                let off = furthest_vertex(field.clone(), 5, qef_tolerance);
+                assert!(off < 1e-5, "{off} off, turned by {a} and {b}");
+            }
         }
+    }
+
+    #[test]
+    fn test_vertex_of_a_saddle_is_near_it() {
+        // The planes of its crossings meet anywhere, or nowhere near it.
+        for i in 0..400 {
+            let t = |k: f32| (i as f32 * k).fract() - 0.5;
+            let (x, y, z) = Tree::axes();
+            let field = z
+                - x.clone() * y.clone() * (1.5 + t(0.618))
+                - x * t(0.414)
+                - y.square() * t(0.732)
+                - t(0.236);
+            let off = {
+                let shape = tree_to_shape(field.clone());
+                let octree =
+                    Octree::build(&shape, &depth0_single_thread()).unwrap();
+                let mut eval = VmShape::new_point_eval();
+                let vm = VmShape::from(field);
+                let tape = vm.point_tape(Default::default());
+                let p = octree.verts[0].pos;
+                eval.eval(&tape, p.x, p.y, p.z).unwrap().0.abs()
+            };
+            // 0.47 if it were left where they meet, in a cell 2 wide
+            assert!(off < 0.3, "{off} off in saddle {i}");
+        }
+    }
+
+    /// How far from zero the field is at any vertex of its mesh
+    fn furthest_vertex(field: Tree, depth: u8, qef_tolerance: f32) -> f32 {
+        let shape = tree_to_shape(field.clone());
+        let settings = Settings {
+            depth,
+            qef_tolerance,
+            ..Default::default()
+        };
+        let mesh = Octree::build(&shape, &settings).unwrap().walk_dual();
+        assert!(!mesh.vertices.is_empty());
+        let mut eval = VmShape::new_point_eval();
+        let vm = VmShape::from(field);
+        let tape = vm.point_tape(Default::default());
+        mesh.vertices
+            .iter()
+            .map(|p| eval.eval(&tape, p.x, p.y, p.z).unwrap().0.abs())
+            .fold(0.0f32, f32::max)
     }
 
     #[test]

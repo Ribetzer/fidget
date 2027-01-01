@@ -68,6 +68,15 @@ impl QuadraticErrorSolver {
     ///
     /// Also returns the QEF error as the second item in the tuple
     pub fn solve(&self) -> (CellVertex<3>, f32) {
+        let (pos, err, _) = self.solve_from(3);
+        (pos, err)
+    }
+
+    /// `solve` from no more than `most` of the eigenvalues, and how many it was
+    ///
+    /// From fewer, the vertex is on fewer of the planes and nearer to the mass
+    /// point.
+    pub fn solve_from(&self, most: usize) -> (CellVertex<3>, f32, usize) {
         // This gets a little tricky; see
         // https://www.mattkeeter.com/projects/qef for a walkthrough of QEF math
         // and references to primary sources.
@@ -106,7 +115,8 @@ impl QuadraticErrorSolver {
         // 3 => all eigenvalues are valid, this is a planar, edge, or corner
         let rank = (0..3)
             .find(|i| singular_values[*i].abs() < cutoff)
-            .unwrap_or(3);
+            .unwrap_or(3)
+            .min(most);
 
         let epsilon = singular_values.get(rank).cloned().unwrap_or(0.0);
         let sol = svd.solve(&atb, epsilon);
@@ -117,7 +127,7 @@ impl QuadraticErrorSolver {
             + self.btb)
             .max(1e-6);
 
-        (CellVertex { pos }, err)
+        (CellVertex { pos }, err, rank)
     }
 }
 
