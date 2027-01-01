@@ -872,7 +872,12 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
                     })
                 };
                 let (mut pos, err, mut rank) = qef.solve_from(3);
-                if over(&pos) > MAX_VERT_OVERSHOOT {
+                let unasked = if self.octree.qef_tol < 0.0 {
+                    MAX_EDGE_OVERSHOOT
+                } else {
+                    MAX_VERT_OVERSHOOT
+                };
+                if over(&pos) > unasked {
                     let mp = qef.mass_point();
                     let mut at = arrayvec::ArrayVec::<_, 4>::new();
                     at.push(CellVertex {
@@ -966,7 +971,9 @@ const QEF_ERR_EMPTY: f32 = -1.0;
 /// How far outside its own cell a leaf vertex may land unasked, in cell widths.
 ///
 /// The cone of `test_cone_vert` has its tip 0.2 out; the solves this guards
-/// against are 15 out.
+/// against are 15 out. A mesh to measure by (`Settings::qef_tolerance` below
+/// zero) has its vertices as far as `MAX_EDGE_OVERSHOOT` unasked: over a sharp
+/// hump it does better to be above the shape than under it.
 const MAX_VERT_OVERSHOOT: f32 = 0.5;
 
 /// And where the shape's field says that it is on an edge.
