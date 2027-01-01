@@ -941,7 +941,7 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
                     if turns {
                         let g = ways.iter().map(|g| g.norm()).sum::<f32>()
                             / ways.len() as f32;
-                        let on = self.onto_shape(pos, &cell, g);
+                        let on = self.onto_shape(pos, &cell, g, &sum);
                         // Not onto another part of it, by the next cell's
                         let far = over(&pos).max(MAX_VERT_OVERSHOOT);
                         if on.pos != pos.pos && over(&on) <= far {
@@ -983,12 +983,15 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
     /// says how far off it is and which way. A vertex on an edge reads zero and
     /// stays, as does one a little off a curve ([`MAX_VERT_OFF`]).
     ///
-    /// `slope` is how fast the field grows at the crossings.
+    /// `slope` is how fast the field grows at the crossings, and `way` which
+    /// way, over them all: a place that faces the other way is another part's,
+    /// across a gap.
     fn onto_shape(
         &mut self,
         mut pos: CellVertex<3>,
         cell: &CellIndex<3>,
         slope: f32,
+        way: &nalgebra::Vector3<f32>,
     ) -> CellVertex<3> {
         let w = (0..3).fold(f32::INFINITY, |w, a| {
             let b = cell.bounds.bounds[a];
@@ -1008,7 +1011,8 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
             return pos;
         }
         let mut best = (off[0].abs(), pos);
-        for _ in 0..4 {
+        // Four steps, and where the last led
+        for _ in 0..5 {
             let p = pos.pos;
             let Ok(out) = self.eval_grad_slice.eval_raw(
                 self.whole.g_tape(&mut self.tape_storage),
@@ -1021,7 +1025,7 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
                 unreachable!()
             };
             let d: nalgebra::Vector4<f32> = out[0].into();
-            if d.w.abs() < best.0 {
+            if d.w.abs() < best.0 && d.xyz().dot(way) > 0.0 {
                 best = (d.w.abs(), pos);
             }
             let g = d.xyz();
@@ -1934,6 +1938,27 @@ mod test {
                 off / cell
             );
         }
+    }
+
+    #[test]
+    fn test_ridge_is_not_moved_over_a_gap() {
+        // One cell, 2 wide, with a ridge whose sides of 60 degrees meet 1.04
+        // above its flat top, and 0.56 under a roof.
+        let (_, y, z) = Tree::axes();
+        let (sin, cos) = (0.5, 0.75f32.sqrt());
+        let side = y.abs() * cos + z.clone() * sin - (cos - 0.45);
+        let top = -0.9 + 0.4 * 3f32.sqrt();
+        let field =
+            |roof: f32| side.clone().max(z.clone() - top).min(roof - z.clone());
+        let vertex = |roof: f32| {
+            let shape = tree_to_shape(field(roof));
+            let octree =
+                Octree::build(&shape, &depth0_single_thread()).unwrap();
+            octree.verts[0].pos
+        };
+        // On the top where there is no roof, and with one never on that.
+        assert!((vertex(9.0).z - top).abs() < 1e-4, "{}", vertex(9.0));
+        assert!(vertex(top + 1.6).z < 1.0, "{}", vertex(top + 1.6));
     }
 
     /// How far from zero the field is at any vertex of its mesh
