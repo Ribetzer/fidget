@@ -941,7 +941,7 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
                     if turns {
                         let g = ways.iter().map(|g| g.norm()).sum::<f32>()
                             / ways.len() as f32;
-                        let on = self.onto_shape(pos, &cell, g, &sum);
+                        let on = self.onto_shape(pos, &cell, g, &ways);
                         // Not onto another part of it, by the next cell's
                         let far = over(&pos).max(MAX_VERT_OVERSHOOT);
                         if on.pos != pos.pos && over(&on) <= far {
@@ -983,15 +983,16 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
     /// says how far off it is and which way. A vertex on an edge reads zero and
     /// stays, as does one a little off a curve ([`MAX_VERT_OFF`]).
     ///
-    /// `slope` is how fast the field grows at the crossings, and `way` which
-    /// way, over them all: a place that faces the other way is another part's,
-    /// across a gap.
+    /// `slope` is how fast the field grows at the crossings, and `ways` which
+    /// way at each: a place that faces against them all is another part's,
+    /// across a gap. (Against their sum will not do: of a blade's two sides
+    /// one may have most of the crossings.)
     fn onto_shape(
         &mut self,
         mut pos: CellVertex<3>,
         cell: &CellIndex<3>,
         slope: f32,
-        way: &nalgebra::Vector3<f32>,
+        ways: &[nalgebra::Vector3<f32>],
     ) -> CellVertex<3> {
         let w = (0..3).fold(f32::INFINITY, |w, a| {
             let b = cell.bounds.bounds[a];
@@ -1025,7 +1026,8 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
                 unreachable!()
             };
             let d: nalgebra::Vector4<f32> = out[0].into();
-            if d.w.abs() < best.0 && d.xyz().dot(way) > 0.0 {
+            let faces = ways.iter().any(|g| d.xyz().dot(g) > 0.0);
+            if d.w.abs() < best.0 && faces {
                 best = (d.w.abs(), pos);
             }
             let g = d.xyz();
