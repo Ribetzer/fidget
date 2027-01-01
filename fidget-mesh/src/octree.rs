@@ -1166,7 +1166,7 @@ impl LeafHermiteData {
         // Accumulate face QEFs along edges
         for t in [X, Y, Z] {
             let u = t.next();
-            let v = t.next();
+            let v = u.next();
             for face in 0..2 {
                 let a = if face == 1 {
                     t.into()
@@ -1180,26 +1180,29 @@ impl LeafHermiteData {
                 for q in [a, b, c, d] {
                     out.face_qefs[f] += leafs[q.index()].face_qefs[f];
                 }
-                // Edges oriented along the v axis on this face
-                let edge_index_v = v.index() * 4 + face * 2 + 1;
-                out.face_qefs[f] +=
-                    leafs[a.index()].intersections[edge_index_v].into();
-                out.face_qefs[f] +=
-                    leafs[b.index()].intersections[edge_index_v].into();
-
-                // Edges oriented along the u axis on this face
-                let edge_index_u = v.index() * 4 + face * 2 + 1;
+                // Edges oriented along the u axis on this face. An edge's index
+                // has the side it is on along the next axis, then along the
+                // one after: here v, where it is at the middle, then t.
+                let edge_index_u = u.index() * 4 + face * 2 + 1;
                 out.face_qefs[f] +=
                     leafs[a.index()].intersections[edge_index_u].into();
                 out.face_qefs[f] +=
-                    leafs[c.index()].intersections[edge_index_u].into();
+                    leafs[b.index()].intersections[edge_index_u].into();
+
+                // Edges oriented along the v axis: on a side of t, then at the
+                // middle of u
+                let edge_index_v = v.index() * 4 + face + 2;
+                out.face_qefs[f] +=
+                    leafs[a.index()].intersections[edge_index_v].into();
+                out.face_qefs[f] +=
+                    leafs[c.index()].intersections[edge_index_v].into();
             }
         }
 
         // Accumulate center QEFs
         for t in [X, Y, Z] {
             let u = t.next();
-            let v = t.next();
+            let v = u.next();
 
             // Accumulate the four inner face QEFs
             let a = Corner::<3>::new(0);
@@ -2142,6 +2145,87 @@ mod test {
             6.0,
             "bad accumulated QEF in center"
         );
+    }
+
+    /// The eight leafs of a cell of two have 54 edges between them, and a
+    /// crossing of any one is in the cell's own QEF, once.
+    #[test]
+    fn test_qef_merging_reads_every_edge_once() {
+        let mut edges = 0;
+        for axis in 0..3 {
+            for (i, j, k) in (0..3)
+                .flat_map(|i| (0..3).map(move |j| (i, j)))
+                .flat_map(|(i, j)| (0..2).map(move |k| (i, j, k)))
+            {
+                // Where it is, in leafs: along the axis, then the two after it
+                let mut at = [0; 3];
+                at[axis] = k;
+                at[(axis + 1) % 3] = i;
+                at[(axis + 2) % 3] = j;
+                let mut pos = nalgebra::Vector4::from_element(1.0);
+                for n in 0..3 {
+                    pos[n] = at[n] as f32;
+                }
+                pos[axis] += 0.25;
+                let grad = nalgebra::Vector4::new(0.0, 0.6, 0.8, 0.0);
+
+                // Each of the leafs about it has it, as a build gives it to them
+                let mut leafs = [LeafHermiteData::default(); 8];
+                for (n, leaf) in leafs.iter_mut().enumerate() {
+                    let side = |m: usize| at[m] as i32 - ((n >> m) & 1) as i32;
+                    let (u, v) = (side((axis + 1) % 3), side((axis + 2) % 3));
+                    if side(axis) == 0
+                        && (0..2).contains(&u)
+                        && (0..2).contains(&v)
+                    {
+                        leaf.intersections[axis * 4 + (u + 2 * v) as usize] =
+                            LeafIntersection { pos, grad };
+                    }
+                }
+                let merged = LeafHermiteData::merge(leafs).unwrap();
+                assert_eq!(
+                    merged.intersection_count(),
+                    1.0,
+                    "the edge at {at:?} along {axis}"
+                );
+                edges += 1;
+            }
+        }
+        assert_eq!(edges, 54);
+    }
+
+    /// And what has been gathered in a leaf's face or middle is in it once too,
+    /// whether the face is one of the cell's or between two leafs.
+    #[test]
+    fn test_qef_merging_reads_every_face_once() {
+        let one: QuadraticErrorSolver = LeafIntersection {
+            pos: nalgebra::Vector4::new(0.3, 0.4, 0.5, 1.0),
+            grad: nalgebra::Vector4::new(0.0, 0.6, 0.8, 0.0),
+        }
+        .into();
+        for n in 0..8 {
+            let mut leafs = [LeafHermiteData::default(); 8];
+            leafs[n].center_qef = one;
+            let merged = LeafHermiteData::merge(leafs).unwrap();
+            assert_eq!(merged.intersection_count(), 1.0, "the middle of {n}");
+            for axis in 0..3 {
+                for side in 0..2 {
+                    let mut leafs = [LeafHermiteData::default(); 8];
+                    leafs[n].face_qefs[axis * 2 + side] = one;
+                    // The leaf on the face's other side has it as well
+                    if (n >> axis) & 1 != side {
+                        leafs[n ^ (1 << axis)].face_qefs[axis * 2 + 1 - side] =
+                            one;
+                    }
+                    let merged = LeafHermiteData::merge(leafs).unwrap();
+                    assert_eq!(
+                        merged.intersection_count(),
+                        1.0,
+                        "side {side} of {n} along {axis}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
