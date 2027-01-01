@@ -86,7 +86,7 @@ impl Octree {
             Self::build_inner_mt(shape, settings, vars, threads)
         } else {
             let mut eval = RenderHandle::new(shape.clone());
-            let mut out = OctreeBuilder::new(settings, vars);
+            let mut out = OctreeBuilder::new(settings, vars, eval.clone());
             let mut hermite = LeafHermiteData::default();
             if out.recurse(&mut eval, CellIndex::default(), &mut hermite) {
                 Some(out.octree)
@@ -141,7 +141,10 @@ impl Octree {
         let out = threads.run(|| {
             todo.par_iter()
                 .map_init(
-                    || (OctreeBuilder::new(settings, vars), rh.clone()),
+                    || {
+                        let whole = rh.clone();
+                        (OctreeBuilder::new(settings, vars, whole), rh.clone())
+                    },
                     |(builder, eval), cell| {
                         let mut hermite = LeafHermiteData::default();
                         // Patch our cell so that it builds at index 0
@@ -511,6 +514,9 @@ pub(crate) struct OctreeBuilder<'a, F: Function + RenderHints> {
     max_depth: u8,
     vars: &'a ShapeVars<f32>,
 
+    /// The shape unsimplified, to be read outside the cell at hand
+    whole: RenderHandle<F>,
+
     eval_float_slice: ShapeBulkEval<F::FloatSliceEval>,
     eval_interval: ShapeTracingEval<F::IntervalEval>,
     eval_grad_slice: ShapeBulkEval<F::GradSliceEval>,
@@ -525,6 +531,7 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
     pub(crate) fn new(
         settings: &'a Settings,
         vars: &'a ShapeVars<f32>,
+        whole: RenderHandle<F>,
     ) -> Self {
         let world_to_model =
             if settings.world_to_model == nalgebra::Matrix4::identity() {
@@ -541,6 +548,7 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
             cancel: settings.cancel.clone(),
             max_depth: settings.depth,
             world_to_model,
+            whole,
             vars,
 
             eval_float_slice: Shape::<F>::new_float_slice_eval(),
@@ -894,7 +902,7 @@ impl<'a, F: Function + RenderHints> OctreeBuilder<'a, F> {
                         at_axis(a).collect::<arrayvec::ArrayVec<f32, 4>>()
                     });
                     let off = match self.eval_float_slice.eval_raw(
-                        eval.f_tape(&mut self.tape_storage),
+                        self.whole.f_tape(&mut self.tape_storage),
                         &xs,
                         &ys,
                         &zs,
